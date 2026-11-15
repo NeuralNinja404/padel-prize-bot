@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""PADO prize digest: upcoming Kyiv padel tournaments whose prize is worth at least N UAH.
+"""Padel prize digest: upcoming Kyiv padel tournaments whose prize is worth at least N UAH.
 
-Tournaments come from PADO's API (api.pado.app). Prize amounts are read from each
-tournament's title and description; racket prizes are priced at Ukrainian padel shops
+Tournaments come from PADO's API (api.pado.app) and from DropBall's public tournament list
+(dropball.app, see dropball.py). Prize amounts are read from each tournament's title and
+description (DropBall publishes titles only); racket prizes are priced at Ukrainian padel shops
 (padel-tennis.com.ua, tennisgo.com.ua) and the prices are cached for a week.
 
 This module is the core of the Telegram bot (bot.py / app.py, deployed on Vercel) and also a
@@ -31,6 +32,8 @@ import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 
+import dropball
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(ROOT, "data")
 OUT_DIR = os.path.join(ROOT, "out")
@@ -55,6 +58,9 @@ DEFAULT_CONFIG = {
     "include_full": True,              # keep full tournaments (the waitlist may still work)
     "show_maybe": True,                # also list prizes that can't be valued yet
     "price_cache_days": 7,
+    # DropBall clubs that count as the city: a regular expression (case-insensitive) matched against
+    # "<town>, <address>". By default Kyiv and Kyiv region, like PADO's Kyiv list, which has Kriukivshchyna.
+    "dropball_area": "^Київ,|Київська обл|Киевская обл|Kyiv Oblast",
 }
 
 log = logging.getLogger("pado_prizes")
@@ -157,6 +163,12 @@ def city_name(cfg):
     return cfg.get("city_name") or cfg["city"]
 
 
+def heading(cfg):
+    """"Падел у Києві: призи від 5 000 ₴" """
+    city_in = cfg.get("city_in") or f"у {city_name(cfg)}"
+    return f"Падел {city_in}: призи від {fmt_uah(cfg['min_prize_uah'])}"
+
+
 def tidy(text, limit=90):
     """One line, no leading emoji/bullets, cut to `limit` characters."""
     text = re.sub(r"[￼﻿​-‏⁠]", "", text)  # object-replacement / zero-width junk
@@ -195,6 +207,28 @@ def start_time(t):
     return dt.datetime(day.year, day.month, day.day, int(hh), int(mm), tzinfo=tz)
 
 
+def pado_event(t, club):
+    """A PADO tournament in the shape build_entries works with (dropball.event gives DropBall's the same)."""
+    players, most = t.get("playersCount") or 0, t.get("maxParticipants")
+    return {
+        "id": t["id"],
+        "source": "pado",
+        "url": TOURNAMENT_LINK.format(id=t["id"]),
+        "start": start_time(t),
+        "end": (t.get("timeTo") or "")[:5],
+        "name": t.get("name") or "",
+        "description": t.get("description") or "",
+        "club": club,
+        "fee": t.get("cost"),
+        "fee_unit": "",
+        "players": players,
+        "max_players": most,
+        "full": players >= (most or 10 ** 9),
+        "waitlist": t.get("waitlistCount") or 0,
+        "pairs": t.get("enrollment") == "double",
+    }
+
+
 def club_names(tournaments, store):
     """Tournament id -> club name. Uses the tournament's location text, else PADO's club endpoints (cached)."""
     cache = store.get("clubs", {}) or {}
@@ -227,15 +261,59 @@ def club_names(tournaments, store):
     return names
 
 
+WHO = {"women": "лише для жінок", "men": "лише для чоловіків"}
+
+
 def who_can_play(name):
     n = name.lower()
     women = re.search(r"girls?\b|ladies|women|жіноч|дівчат", n)
     men = re.search(r"\bmen\b|\bmen[’']s|чоловіч|хлопц", n)
     if women and not men:
-        return "лише для жінок"
+        return WHO["women"]
     if men and not women:
-        return "лише для чоловіків"
+        return WHO["men"]
     return ""
+
+
+# --------------------------------------------------------------------------- DropBall
+
+def dropball_events(cfg, now, kept):
+    """DropBall tournaments in the city for this check (see dropball.py). A DropBall failure never stops a check.
+
+    `kept` holds the saved list items of the DropBall tournaments the previous check listed. DropBall's public
+    list shows only the nearest ~15 tournaments in Ukraine, so a listed one can drop out of it before it starts:
+    then its own page is checked, and it stays while the page says it's on. If the list can't be read at all,
+    the previous ones stay as they were, so nothing is announced twice once it's back."""
+    city = f"^{re.escape(city_name(cfg))},"  # just the city itself
+    try:
+        area = re.compile(cfg.get("dropball_area") or city, re.I)
+    except re.error as error:
+        log.warning("dropball_area in config.json isn't a valid regular expression (%s); using the city only", error)
+        area = re.compile(city, re.I)
+    waiting = {}
+    for key, item in kept.items():
+        e = dropball.event(item)
+        if e and e["start"] > now:
+            waiting[key] = e
+    try:
+        listed = dropball.fetch(http)
+    except Exception as error:  # DropBall down or its page changed
+        log.warning("DropBall's list couldn't be read; keeping the tournaments it listed before: %s", error)
+        return list(waiting.values())
+    events = [e for e in listed if area.search(e["area"])]
+    seen = {e["id"] for e in listed}
+    for key, e in waiting.items():
+        if key in seen:
+            continue
+        try:
+            item = dropball.recheck(e["raw"], http)
+        except Exception as error:  # can't tell, so keep it as it was
+            log.warning("DropBall tournament %s couldn't be looked up: %s", key, error)
+            item = e["raw"]
+        found = dropball.event(item) if item else None
+        if found:
+            events.append(found)
+    return events
 
 
 # --------------------------------------------------------------------------- prize text
@@ -572,35 +650,37 @@ def assess(t, pricer, threshold):
     return ("maybe" if unknown else "no"), None, unknown
 
 
-def build_entries(tournaments, cfg, now, pricer, clubs, previous):
+def build_entries(events, cfg, now, pricer, previous):
+    """The list's entries, from tournaments of either source (pado_event / dropball.event), and every
+    tournament's status for the next check to compare with."""
     entries, statuses = [], {}
-    for t in tournaments:
-        start = start_time(t)
+    for t in events:
+        start = t["start"]
         if start <= now:
             continue
         status, best, unknown = assess(t, pricer, cfg["min_prize_uah"])
         prize = best["label"] if best else "; ".join(unknown)
         worth = best["worth"] if best else ""
         statuses[str(t["id"])] = {"status": status, "prize": prize, "worth": worth}
-        full = (t.get("playersCount") or 0) >= (t.get("maxParticipants") or 10 ** 9)
-        if status == "no" or (status == "maybe" and not cfg["show_maybe"]) or (full and not cfg["include_full"]):
+        if status == "no" or (status == "maybe" and not cfg["show_maybe"]) or (t["full"] and not cfg["include_full"]):
             continue
         before = previous.get(str(t["id"]))
-        end = (t.get("timeTo") or "")[:5]
         entries.append({
             "id": t["id"],
-            "url": TOURNAMENT_LINK.format(id=t["id"]),
+            "source": t["source"],
+            "url": t["url"],
             "start": start.isoformat(),
-            "when": f"{fmt_day(start)}, {start:%H:%M}" + (f"–{end}" if end else ""),
-            "name": display_name(t.get("name") or ""),
-            "club": clubs.get(t["id"], ""),
-            "fee": t.get("cost"),
-            "players": t.get("playersCount") or 0,
-            "max_players": t.get("maxParticipants"),
-            "full": full,
-            "waitlist": t.get("waitlistCount") or 0,
-            "pairs": t.get("enrollment") == "double",
-            "who": who_can_play(t.get("name") or ""),
+            "when": f"{fmt_day(start)}, {start:%H:%M}" + (f"–{t['end']}" if t["end"] else ""),
+            "name": display_name(t["name"]),
+            "club": t["club"],
+            "fee": t["fee"],
+            "fee_unit": t["fee_unit"],
+            "players": t["players"],
+            "max_players": t["max_players"],
+            "full": t["full"],
+            "waitlist": t["waitlist"],
+            "pairs": t["pairs"],
+            "who": WHO.get(t.get("gender") or "") or who_can_play(t["name"]),
             "status": status,
             "value": best["value"] if best else None,
             "worth": worth,
@@ -612,17 +692,30 @@ def build_entries(tournaments, cfg, now, pricer, clubs, previous):
             "changed": bool(before) and before.get("status") == status and before.get("prize") != prize,
         })
     entries.sort(key=lambda e: e["start"])
-    return entries, statuses
+    return without_duplicates(entries), statuses
+
+
+def without_duplicates(entries):
+    """A tournament posted on both PADO and DropBall (same start, same prize value) is listed once, from PADO,
+    whose description is the fuller one."""
+    on_pado = {(e["start"], e["value"]) for e in entries if e["source"] == "pado" and e["status"] == "yes"}
+    return [e for e in entries
+            if not (e["source"] == "dropball" and e["status"] == "yes" and (e["start"], e["value"]) in on_pado)]
 
 
 # --------------------------------------------------------------------------- reports
 
 def tags(e):
-    return [x for x in ("парний" if e["pairs"] else "", e["who"]) if x]
+    """Notes after a tournament: which app it's in when that's DropBall (PADO is the default), pairs, who."""
+    return [x for x in ("DropBall" if e.get("source") == "dropball" else "", "парний" if e["pairs"] else "",
+                        e["who"]) if x]
 
 
 def fee(e):
-    return fmt_uah(e["fee"]) if e["fee"] else "—"
+    """"1 300 ₴" (per player), or with DropBall's other units: "5 000 ₴ за пару", "1 200 ₴ з команди"."""
+    if not e["fee"]:
+        return "—"
+    return fmt_uah(e["fee"]) + (f" {e['fee_unit']}" if e.get("fee_unit") else "")
 
 
 def plural(n, one, few, many):
@@ -671,7 +764,7 @@ def render_markdown(entries, cfg, now):
     def cell(text):
         return str(text).replace("|", "/").replace("\n", " ")
 
-    out = [f"# PADO {city_name(cfg)}: призи від {limit}", "",
+    out = [f"# {heading(cfg)}", "",
            f"Оновлено {fmt_day(now)}, {now:%H:%M}. {tournaments_count(len(yes))}"
            + (f", {new_count(new)}" if new else "") + ".", ""]
     if yes:
@@ -697,7 +790,7 @@ def render_markdown(entries, cfg, now):
 
 HTML_PAGE = """<!doctype html>
 <html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Призи PADO</title>
+<title>Призи падел-турнірів</title>
 <style>
 :root {{ --bg:#fafaf9; --fg:#1c1917; --muted:#78716c; --line:#e7e5e4; --card:#fff; --accent:#0f766e; --new:#fef3c7; }}
 @media (prefers-color-scheme: dark) {{ :root {{ --bg:#1c1917; --fg:#f5f5f4; --muted:#a8a29e; --line:#44403c;
@@ -718,7 +811,7 @@ a {{ color:var(--accent); text-decoration:none; }} a:hover {{ text-decoration:un
   border:1px solid var(--line); color:var(--muted); }}
 .note {{ display:block; color:var(--muted); font-size:12px; }}
 </style></head><body><main>
-<h1>PADO {city}: призи від {limit}</h1>
+<h1>{heading}</h1>
 <p class="meta">Оновлено {updated}. {summary}</p>
 {body}
 <p class="foot">Вартість: сертифікати й гроші — як указав організатор; ракетки — за звичайною ціною в
@@ -761,8 +854,8 @@ def render_html(entries, cfg, now):
                      '<div class="wrap"><table><tr><th>Коли</th><th>Турнір</th><th>Клуб</th>'
                      f"<th>Що відомо</th><th>Внесок</th></tr>{rows}</table></div>")
     summary = tournaments_count(len(yes)) + (f", {new_count(new)}" if new else "") + "."
-    return HTML_PAGE.format(city=esc(city_name(cfg)), limit=esc(fmt_uah(cfg["min_prize_uah"])),
-                            updated=f"{fmt_day(now)}, {now:%H:%M}", summary=summary, body="\n".join(parts))
+    return HTML_PAGE.format(heading=esc(heading(cfg)), updated=f"{fmt_day(now)}, {now:%H:%M}", summary=summary,
+                            body="\n".join(parts))
 
 
 # --------------------------------------------------------------------------- Telegram
@@ -804,7 +897,7 @@ def render_telegram(entries, cfg, only_news=False, updated=None):
     `updated` (a datetime) adds when the list was checked to the full list's header."""
     yes, maybe, new = counts(entries)
     esc = html.escape
-    title = f"🎾 <b>PADO {esc(city_name(cfg))}: призи від {esc(fmt_uah(cfg['min_prize_uah']))}</b>\n"
+    title = f"🎾 <b>{esc(heading(cfg))}</b>\n"
     if only_news:
         shown = news(entries)
         changed = len(shown) - new
@@ -836,18 +929,26 @@ def render_telegram(entries, cfg, only_news=False, updated=None):
 # --------------------------------------------------------------------------- one check
 
 def run_check(cfg, now, store):
-    """Fetch tournaments, value their prizes and compare with the previous check.
+    """Fetch tournaments from PADO and DropBall, value their prizes and compare with the previous check.
 
-    Saves the caches, the state used to spot news next time and the "latest" list in `store`.
+    Saves the caches, the state used to spot news next time and the "latest" list in `store`. The state also
+    keeps the DropBall tournaments on the list, to look them up if they drop out of DropBall's short list.
     Returns (entries, number of tournaments checked)."""
+    state = store.get("state", {}) or {}
+    previous = state.get("tournaments", {})
     tournaments = fetch_tournaments(cfg, now)
-    previous = (store.get("state", {}) or {}).get("tournaments", {})
+    clubs = club_names(tournaments, store)
+    events = [pado_event(t, clubs.get(t["id"], "")) for t in tournaments]
+    from_dropball = dropball_events(cfg, now, state.get("dropball") or {})
     pricer = Pricer(cfg["price_cache_days"], now, store)
-    entries, statuses = build_entries(tournaments, cfg, now, pricer, club_names(tournaments, store), previous)
+    entries, statuses = build_entries(events + from_dropball, cfg, now, pricer, previous)
     pricer.save()
-    store.put("state", {"updated": now.isoformat(), "tournaments": statuses})
-    store.put("latest", {"updated": now.isoformat(), "checked": len(tournaments), "tournaments": entries})
-    return entries, len(tournaments)
+    listed = ("yes", "maybe") if cfg["show_maybe"] else ("yes",)
+    kept = {e["id"]: e["raw"] for e in from_dropball if statuses.get(e["id"], {}).get("status") in listed}
+    store.put("state", {"updated": now.isoformat(), "tournaments": statuses, "dropball": kept})
+    checked = len(tournaments) + len(from_dropball)
+    store.put("latest", {"updated": now.isoformat(), "checked": checked, "tournaments": entries})
+    return entries, checked
 
 
 # --------------------------------------------------------------------------- main
@@ -867,7 +968,7 @@ def setup_logging():
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="List upcoming PADO tournaments with valuable prizes.")
+    ap = argparse.ArgumentParser(description="List upcoming PADO and DropBall tournaments with valuable prizes.")
     ap.add_argument("--quiet", action="store_true", help="don't print the report")
     args = ap.parse_args(argv)
     setup_logging()
