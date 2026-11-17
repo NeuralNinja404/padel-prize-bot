@@ -7,6 +7,5 @@
   "days_ahead": 90,
   "include_full": true,
   "show_maybe": false,
-  "price_cache_days": 7,
-  "dropball_area": "^Київ,|Київська обл|Киевская обл|Kyiv Oblast"
+  "price_cache_days": 7
 }

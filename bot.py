@@ -1,4 +1,4 @@
-"""Telegram bot for padel tournaments with valuable prizes, from PADO and DropBall.
+"""Telegram bot for PADO prize tournaments.
 
 Friends press Start to subscribe and get the current list, /list shows it any time, /stop turns
 alerts off, and once a day subscribers get a message about tournaments that are new on the list
@@ -32,11 +32,11 @@ COMMANDS = [
     ("stop", "Вимкнути сповіщення"),
     ("help", "Що вміє цей бот"),
 ]
-DESCRIPTION = ("Турніри з паделу {city_in} на PADO і DropBall з призами від {limit}: ракетки, сертифікати, гроші. "
+DESCRIPTION = ("Турніри з паделу {city_in} на PADO з призами від {limit}: ракетки, сертифікати, гроші. "
                "Запустіть бота, щоб отримати список і повідомлення про кожен новий такий турнір.")
-SHORT_DESCRIPTION = "Турніри з паделу {city_in} на PADO і DropBall з призами від {limit}"
-WELCOME = ("👋 Я стежу за турнірами з паделу {city_in} на PADO і DropBall та відбираю ті, де приз коштує від "
-           "{limit}: ракетки, сертифікати, гроші.\n\n"
+SHORT_DESCRIPTION = "Турніри з паделу {city_in} на PADO з призами від {limit}"
+WELCOME = ("👋 Я стежу за турнірами з паделу {city_in} на PADO і відбираю ті, де приз коштує від {limit}: "
+           "ракетки, сертифікати, гроші.\n\n"
            "• Раз на день я напишу, якщо з’явиться новий такий турнір. Якщо нічого нового, повідомлень не буде.\n"
            "• /list — актуальний список будь-коли.\n"
            "• /stop — вимкнути сповіщення.\n\n"
@@ -362,7 +362,7 @@ class Bot:
         return core.render_telegram(self.upcoming(doc.get("tournaments", [])), self.cfg, updated=updated)
 
     def upcoming(self, entries):
-        """The daily check's list without the tournaments that have started since (no request to PADO or DropBall)."""
+        """The daily check's list without the tournaments that have started since (no request to PADO)."""
         now = self.clock()
         return [e for e in entries if not e.get("start") or dt.datetime.fromisoformat(e["start"]) > now]
 
@@ -435,7 +435,7 @@ class Bot:
     # ------------------------------------------------------------------ daily check
 
     def daily(self, now=None, broadcast=True):
-        """Check PADO and DropBall and message every subscriber about what's new. Returns a summary for the logs.
+        """Check PADO and message every subscriber about what's new. Returns a summary for the logs.
 
         broadcast=False refreshes the stored list without messaging anyone (e.g. after changing texts,
         when every prize label would otherwise look "changed")."""

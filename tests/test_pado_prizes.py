@@ -196,15 +196,13 @@ class NewAndChanged(unittest.TestCase):
     def entries(self, previous):
         ts = [self.tournament(1, "A | СЕРТИФІКАТ 15000 ₴"), self.tournament(2, "B | сертифікат 7000 ₴"),
               self.tournament(3, "C | сертифікат 9000 ₴")]
-        entries, statuses = p.build_entries([p.pado_event(t, "") for t in ts], p.DEFAULT_CONFIG, self.NOW,
-                                            FakePricer({}), previous)
+        entries, statuses = p.build_entries(ts, p.DEFAULT_CONFIG, self.NOW, FakePricer({}), {}, previous)
         return {e["id"]: (e["new"], e["changed"]) for e in entries}, statuses
 
     def test_links_open_the_pado_app_when_installed(self):
-        entries, _ = p.build_entries([p.pado_event(self.tournament(1, "A | СЕРТИФІКАТ 15000 ₴"), "")],
-                                     p.DEFAULT_CONFIG, self.NOW, FakePricer({}), {})
+        entries, _ = p.build_entries([self.tournament(1, "A | СЕРТИФІКАТ 15000 ₴")], p.DEFAULT_CONFIG, self.NOW,
+                                     FakePricer({}), {}, {})
         self.assertEqual(entries[0]["url"], "https://pado.app/d/tournament/1")
-        self.assertEqual(entries[0]["source"], "pado")
 
     def test_first_run_marks_nothing_new(self):
         marks, statuses = self.entries({})
@@ -222,7 +220,7 @@ class NewAndChanged(unittest.TestCase):
     def test_started_tournaments_are_skipped(self):
         t = self.tournament(4, "D | сертифікат 8000 ₴")
         t["startDate"], t["timeFrom"] = "2026-11-09T06:00:00.000Z", "08:00:00"
-        entries, _ = p.build_entries([p.pado_event(t, "")], p.DEFAULT_CONFIG, self.NOW, FakePricer({}), {})
+        entries, _ = p.build_entries([t], p.DEFAULT_CONFIG, self.NOW, FakePricer({}), {}, {})
         self.assertEqual(entries, [])
 
 
@@ -241,7 +239,7 @@ class TelegramRendering(unittest.TestCase):
         messages = p.render_telegram(entries, p.DEFAULT_CONFIG)
         self.assertGreater(len(messages), 1)
         self.assertTrue(all(len(m) <= p.TELEGRAM_LIMIT for m in messages))
-        self.assertTrue(messages[0].startswith("🎾 <b>Падел у Києві: призи від 5 000 ₴</b>"))
+        self.assertTrue(messages[0].startswith("🎾 <b>PADO Київ: призи від 5 000 ₴</b>"))
         joined = "\n".join(messages)
         self.assertTrue(all(e["url"] in joined for e in entries))
 
@@ -306,7 +304,7 @@ class Storage(unittest.TestCase):
         now = dt.datetime(2026, 11, 9, 10, 0, tzinfo=p.KYIV)
         first = [tournament(1, "A | СЕРТИФІКАТ 15000 ₴"), tournament(2, "B | medals")]
         second = first + [tournament(3, "C | сертифікат 7000 ₴")]
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(p.dropball, "fetch", lambda get: []):
+        with tempfile.TemporaryDirectory() as folder:
             store = p.FileStore(folder)
             with mock.patch.object(p, "fetch_tournaments", lambda cfg, now: first):
                 entries, checked = p.run_check(p.DEFAULT_CONFIG, now, store)
