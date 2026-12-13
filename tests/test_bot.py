@@ -43,6 +43,24 @@ class MemoryStore:
         return value
 
 
+class LaggingStore(MemoryStore):
+    """A store whose cached reads can lag behind writes, as Vercel's CDN does for up to a minute."""
+
+    def __init__(self):
+        super().__init__()
+        self.frozen = {}
+
+    def freeze(self, key):
+        """From now on, cached reads of `key` return what it holds at this moment."""
+        self.frozen[key] = json.loads(json.dumps(self.docs.get(key)))
+
+    def get(self, key, default=None, fresh=True):
+        if fresh or key not in self.frozen:
+            return super().get(key, default, fresh)
+        self.reads.append((key, fresh))
+        return default if self.frozen[key] is None else json.loads(json.dumps(self.frozen[key]))
+
+
 class FakeTelegram:
     token = TOKEN
 
@@ -79,7 +97,7 @@ def make_bot(store=None, telegram=None, limiter=None, admin_code="secretcode"):
     store.writes.clear()
     return botlib.Bot(telegram or FakeTelegram(), store, core.DEFAULT_CONFIG, clock=lambda: NOW,
                       limiter=limiter or botlib.CommandLimiter(),  # a fresh limiter per test
-                      admin_code=admin_code)
+                      admin_code=admin_code, recent={})           # and a fresh memory of recent changes
 
 
 def message(bot, chat, text, **chat_fields):
@@ -149,6 +167,41 @@ class Commands(unittest.TestCase):
             message(bot, 42, "/stop")
         sleep.assert_called_once_with(1)
         self.assertEqual(len(tg.sent), 1)
+
+
+class CachedListLagging(unittest.TestCase):
+    """The cached subscriber list can be a minute behind a change (Vercel's CDN); /start and /stop must still work."""
+
+    def test_stop_right_after_start_unsubscribes_and_no_alert_follows(self):
+        store = LaggingStore()
+        bot = make_bot(store)
+        store.freeze("subscribers")   # the cached copy is from before the /start
+        message(bot, 42, "/start")
+        bot.recent.clear()            # the /stop may reach another instance, which knows nothing of the /start
+        message(bot, 42, "/stop")
+        self.assertIn("Сповіщення вимкнено", bot.tg.sent[-1][1])
+        self.assertEqual(bot.subscribers(), [])
+        sent = len(bot.tg.sent)
+        with mock.patch.object(core, "run_check", lambda cfg, now, store: ([entry(10, new=True)], 113)):
+            bot.daily()
+        self.assertEqual(len(bot.tg.sent), sent)  # the daily check's news doesn't reach the chat that stopped
+
+    def test_start_right_after_stop_subscribes_again(self):
+        store = LaggingStore()
+        bot = make_bot(store)
+        message(bot, 42, "/start")
+        store.freeze("subscribers")   # the cached copy still lists 42 after the /stop
+        message(bot, 42, "/stop")
+        message(bot, 42, "/start")
+        self.assertEqual(bot.subscribers(), ["42"])
+
+    def test_stop_checks_the_stored_list_once_and_writes_nothing_if_not_subscribed(self):
+        bot = make_bot()
+        message(bot, 7, "/stop")
+        message(bot, 7, "/stop")  # again, a moment later: this instance now knows, so it's free
+        self.assertEqual(bot.store.writes, [])
+        self.assertEqual([read for read in bot.store.reads if read[1]], [("subscribers", True)])
+        self.assertEqual([text for chat, text in bot.tg.sent].count(botlib.STOPPED), 2)
 
 
 class Daily(unittest.TestCase):
@@ -420,7 +473,6 @@ class SubscriptionCaps(unittest.TestCase):
         bot.store.reads.clear()
         bot.store.writes.clear()
         message(bot, 42, "/start")  # already subscribed
-        message(bot, 7, "/stop")    # not subscribed
         with mock.patch.object(botlib, "NEW_SUBSCRIPTIONS_PER_DAY", 1):
             message(bot, 8, "/start")  # refused: today's new-subscription cap is used up
         self.assertEqual(bot.store.writes, [])

@@ -66,6 +66,11 @@ SUBSCRIPTION_CHANGES_PER_MONTH = 1200   # all subscribes and unsubscribes in a m
 SEND_RATE = 20              # alert messages per second, below Telegram's ~30 for bulk sending
 SEND_WORKERS = 8            # alerts sent in parallel
 MINUTE, HOUR, DAY = 60.0, 3600.0, 86400.0
+# A cached copy of the subscriber list can lag behind a change: Vercel's docs say an overwritten blob "may take
+# up to 60 seconds" to show through its cache. For this long after this instance subscribes or unsubscribes a
+# chat, it goes by what it did instead of the cached copy.
+STALE_CACHE = 180.0
+RECENT_CHANGES = {}         # chat -> (when, subscribed): what this instance last did or saw for the chat
 
 
 def webhook_secret(token):
@@ -190,11 +195,12 @@ class Pace:
 
 
 class Bot:
-    def __init__(self, telegram, store, cfg, clock=None, limiter=None, admin_code=""):
+    def __init__(self, telegram, store, cfg, clock=None, limiter=None, admin_code="", recent=None):
         self.tg, self.store, self.cfg = telegram, store, cfg
         self.clock = clock or (lambda: dt.datetime.now(core.KYIV))
         self.limiter = limiter or COMMAND_LIMITER
         self.admin_code = admin_code  # empty = no one can become admin
+        self.recent = RECENT_CHANGES if recent is None else recent
 
     def text(self, template):
         city = core.city_name(self.cfg)
@@ -238,10 +244,17 @@ class Bot:
         """Subscribe or unsubscribe one chat on its own request.
 
         Returns 'ok', 'already', 'limit_chat', 'limit_all' or 'limit_month'. Checks the cached subscriber list
-        first, so repeats and refusals cost no storage operation; only a real change reads it fresh and writes."""
+        first, so repeated /start and refusals cost no storage operation; a real change reads it fresh and writes.
+        The cached copy can lag a minute behind a change, so /stop never takes its "not subscribed" for an answer
+        (a /stop right after /start would do nothing, and alerts would keep coming): it checks the stored list,
+        at the cost of one counted read. And for a chat this instance changed a moment ago, what it did counts,
+        not the cached copy (so /start right after /stop subscribes again)."""
         key, now = str(chat_id), self.clock()
         cached = self.store.get("subscribers", {}, fresh=False) or {}
-        if (key in (cached.get("chats") or {})) == subscribing:
+        subscribed = self._lately(key, now)
+        if subscribed is None and subscribing:
+            subscribed = key in (cached.get("chats") or {})
+        if subscribed == subscribing:  # None (not known for sure) never matches
             return "already"
         refusal = self._refusal(cached, key, now, subscribing)
         if refusal:
@@ -270,13 +283,33 @@ class Bot:
             doc["changes"] = changes
             return doc
         self.store.update("subscribers", change, default={"chats": {}})
-        return outcome[0] if outcome else "ok"
+        result = outcome[0] if outcome else "ok"
+        if result in ("ok", "already"):  # the stored list now says so
+            self._remember([key], now, subscribing)
+        return result
+
+    def _lately(self, key, now):
+        """True/False if this instance subscribed/unsubscribed the chat (or saw it in the stored list) within
+        STALE_CACHE seconds, when the cached copy may not show it yet; otherwise None."""
+        seen = self.recent.get(key)
+        if seen and (now - seen[0]).total_seconds() < STALE_CACHE:
+            return seen[1]
+        return None
+
+    def _remember(self, keys, now, subscribed):
+        if len(self.recent) > 1000:  # forget what's too old to matter
+            for key, (when, _) in list(self.recent.items()):
+                if (now - when).total_seconds() >= STALE_CACHE:
+                    self.recent.pop(key, None)
+        for key in keys:
+            self.recent[key] = (now, subscribed)
 
     def subscribe(self, chat_id, profile=None):
         return self._set_subscribed(chat_id, True, profile)
 
     def unsubscribe(self, chat_id):
-        """/stop always works (it only ever reduces messages); it just counts toward the chat's changes."""
+        """/stop always works (it only ever reduces messages); it just counts toward the chat's changes.
+        It checks the stored list, not the cached copy, so it holds even right after /start."""
         return self._set_subscribed(chat_id, False)
 
     def unsubscribe_many(self, chat_ids):
@@ -288,6 +321,7 @@ class Bot:
                 chats.pop(key, None)
             return doc
         self.store.update("subscribers", change, default={"chats": {}})  # one write for all of them
+        self._remember(keys, self.clock(), False)
 
     # ------------------------------------------------------------------ the owner's view
     # admins are stored as the "admins" document: {"chats": {"<chat id>": {"since": "<iso time>"}}}
